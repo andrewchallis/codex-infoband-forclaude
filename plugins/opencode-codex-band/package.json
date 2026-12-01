@@ -1,0 +1,13 @@
+{
+  "name": "codex-band",
+  "version": "0.1.0",
+  "description": "OpenCode Desktop pill above the composer showing what Codex is working on",
+  "license": "MIT",
+  "exports": {
+    "./gui-experimental": "./gui-experimental.cjs"
+  },
+  "files": ["gui-experimental.cjs"],
+  "scripts": {
+    "test": "node --test tests/gui.test.cjs"
+  }
+}
