@@ -26,7 +26,18 @@ claude plugin uninstall codex-band@universe-lab
 claude plugin marketplace remove universe-lab
 ```
 
+## OpenCode Desktop
+
+A smaller version for OpenCode Desktop lives in `plugins/opencode-codex-band/`. It reads the same Codex job records and shows a status pill above the message box while a job runs, and for 10 minutes after one ends. It has no Requests page, Stop button or pop-ups. Install it with:
+
+```
+opencode plugin add 'github:andrewchallis/codex-infoband-forclaude#main::path:plugins/opencode-codex-band'
+```
+
+See its [README](plugins/opencode-codex-band/README.md).
+
 ## Layout
 
 - `.claude-plugin/marketplace.json`: the marketplace, one plugin.
 - `plugins/codex-band/`: the mod (`hooks/register.tsx`, its state types in `types/index.d.ts`).
+- `plugins/opencode-codex-band/`: the OpenCode Desktop plugin (`gui-experimental.cjs`, tests in `tests/`).
