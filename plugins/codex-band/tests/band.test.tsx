@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { briefTitle, isOwnPageCall, jobLink, jobsFromPage, notifyCommand, notifyEvent, notifyText, parseMoved, parseNotify } from '../hooks/register'
+import { briefTitle, isCodexStart, isOwnPageCall, jobLink, jobsFromPage, notifyCommand, notifyEvent, notifyText, parseMoved, parseNotify } from '../hooks/register'
 
 const BAND = {
   plugin: 'codex-band',
@@ -7,18 +7,22 @@ const BAND = {
   props: { hasSurvey: false, isWorking: false, maxRows: 4, bodyColumns: 100 },
 } as const
 
-function engine(on: Parameters<Parameters<typeof test>[1]>[1], jobs: object[] = [], onTool?: (e: Record<string, unknown>) => { text?: string } | void, onRun?: (argv: readonly string[], init?: { env?: Record<string, string> }) => void, store: Record<string, unknown> = {}, hasJobFiles = true) {
+// onRun may return a string: that command's stdout. env holds environment variables besides HOME.
+function engine(on: Parameters<Parameters<typeof test>[1]>[1], jobs: object[] = [], onTool?: (e: Record<string, unknown>) => { text?: string; isError?: boolean } | void, onRun?: (argv: readonly string[], init?: { env?: Record<string, string> }) => string | void, store: Record<string, unknown> = {}, hasJobFiles = true, env: Record<string, string> = {}) {
   on('store.get', (_, e) => ({ value: store[e.key] }))
   on('store.set', (_, e) => { store[e.key] = e.value; return { value: undefined } })
   on('store.delete', (_, e) => { delete store[e.key]; return { value: undefined } })
-  on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/a' : undefined }))
+  on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/a' : env[e.name] }))
   on('fs.list', (_, e) => (!hasJobFiles ? { value: [] } : {
     value: [{ name: /state$/.test(e.path) ? 'ws-0123456789abcdef' : 'codex-openai-codex', kind: 'dir', size: 0, mtimeMs: 0, isLink: false }],
   }))
   on('fs.exists', () => ({ value: true }))
   on('fs.read', () => ({ value: JSON.stringify({ jobs }) }))
   on('clock.every', () => ({ value: undefined }))
-  on('process.run', (_, e) => { onRun?.(e.argv, (e as { init?: { env?: Record<string, string> } }).init); return { value: { exitCode: 0, stdout: '', stderr: '' } } })
+  on('process.run', (_, e) => {
+    const out = onRun?.(e.argv, (e as { init?: { env?: Record<string, string> } }).init)
+    return { value: { exitCode: 0, stdout: typeof out === 'string' ? out : '', stderr: '' } }
+  })
   on('ui.toast', () => ({ value: undefined }))
   on('command.register', () => ({ value: { command: 'codex-band' } }))
   on('session.id', () => ({ value: 'me' }))
@@ -337,16 +341,18 @@ test('pop-up settings: read from the page, defaults for what it lacks', () => {
   expect(parseNotify('{"notifyOn": false, "notifyStarted":false, "notifyLongMinutes": 30}')).toMatchObject({ on: false, started: false, finished: true, longMinutes: 30 })
 })
 
-for (const [label, store, expected] of [
-  ['on by default', {}, 1],
-  ['off on the page', { notify: { on: false } }, 0],
-  ['started switched off', { notify: { started: false } }, 0],
+for (const [label, pageSettings, expected] of [
+  ['on by default', '{}', 1],
+  ['off on the page', '{"notifyOn": false}', 0],
+  ['started switched off', '{"notifyStarted": false}', 0],
 ] as const) {
   test(`Windows: a new job of this session pops up once, with its row written (${label})`, async ($, on) => {
     const toasts: Record<string, string>[] = []
     const calls: Record<string, unknown>[] = []
-    engine(on, [runningJob()], e => { calls.push(e) }, (argv, init) => { if (argv[0] === 'powershell.exe') toasts.push(init?.env ?? {}) }, { pageUrl: MINE, ...store })
-    on('session.info', () => ({ value: { platform: 'windows', isHosted: false, transcriptPath: '/t' } }))
+    engine(on, [runningJob()], e => {
+      calls.push(e)
+      if (e.tool === 'ArtifactData' && e.collection === 'settings') return { text: pageSettings }
+    }, (argv, init) => { if (argv[0] === 'powershell.exe') toasts.push(init?.env ?? {}) }, { pageUrl: MINE, notify: parseNotify(pageSettings) }, true, { OS: 'Windows_NT' })
     await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
     await (await $.ui.mount({ ...BAND, surface: 'desktop' })).unmount()
     expect(calls.some(c => c.tool === 'ArtifactData' && c.action === 'set')).toBe(true)
@@ -354,3 +360,45 @@ for (const [label, store, expected] of [
     if (expected) expect(toasts[0]?.CODEX_BAND_TOAST).toContain(`${MINE}#review-1`)
   })
 }
+
+test('Windows: a job still pops up when there is no requests page', async ($, on) => {
+  const toasts: Record<string, string>[] = []
+  const calls: Record<string, unknown>[] = []
+  engine(on, [runningJob()], e => { calls.push(e); if (e.tool === 'Artifact') return { text: '', isError: true } }, (argv, init) => { if (argv[0] === 'powershell.exe') toasts.push(init?.env ?? {}) }, {}, true, { OS: 'Windows_NT' })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await (await $.ui.mount({ ...BAND, surface: 'desktop' })).unmount()
+  expect(calls.some(c => c.tool === 'ArtifactData')).toBe(false)
+  expect(toasts.length).toBe(1)
+  expect(toasts[0]?.CODEX_BAND_TOAST).not.toContain('launch=')
+})
+
+test('macOS: found with uname, the pop-up goes through osascript', async ($, on) => {
+  const runs: string[][] = []
+  engine(on, [runningJob()], undefined, argv => { runs.push([...argv]); return argv[0] === 'uname' ? 'Darwin\n' : undefined }, { pageUrl: MINE })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await (await $.ui.mount({ ...BAND, surface: 'desktop' })).unmount()
+  expect(runs.filter(a => a[0] === 'osascript').length).toBe(1)
+})
+
+test('the brief is the command that started the job, not a later status check', async ($, on) => {
+  const calls: Record<string, unknown>[] = []
+  engine(on, [runningJob()], e => { calls.push(e) }, undefined, { pageUrl: MINE })
+  await $.tool.call({ tool: 'Bash', command: 'node "/p/scripts/codex-companion.mjs" task --background "Review PR #42"' })
+  await $.tool.call({ tool: 'Bash', command: 'node "/p/scripts/codex-companion.mjs" status --json' })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await (await $.ui.mount({ ...BAND, surface: 'desktop' })).unmount()
+  const set = calls.find(c => c.tool === 'ArtifactData' && c.action === 'set') as { data?: { brief?: string } } | undefined
+  expect(set?.data?.brief).toContain('Review PR #42')
+})
+
+test('job-starting Codex calls: task, review and Codex skills, not status, result, cancel or setup', () => {
+  const bash = (command: string) => ({ tool: 'Bash', command })
+  expect(isCodexStart(bash('node "/p/codex-companion.mjs" task --background "x"'))).toBe(true)
+  expect(isCodexStart(bash('node /p/codex-companion.mjs review --base main'))).toBe(true)
+  expect(isCodexStart(bash('node /p/codex-companion.mjs adversarial-review'))).toBe(true)
+  expect(isCodexStart(bash('codex exec "fix it"'))).toBe(true)
+  for (const sub of ['status', 'result', 'cancel', 'setup']) expect(isCodexStart(bash(`node /p/codex-companion.mjs ${sub} --json`))).toBe(false)
+  expect(isCodexStart({ tool: 'Skill', skill: 'codex:rescue' })).toBe(true)
+  expect(isCodexStart({ tool: 'Skill', skill: 'codex:status' })).toBe(false)
+  expect(isCodexStart(bash('git status'))).toBe(false)
+})
