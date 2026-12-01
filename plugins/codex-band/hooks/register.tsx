@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { CodexJob, CodexSnapshot, LoggedRows } from '../types'
+import type { CodexJob, CodexSnapshot, JobBriefs, LoggedRows, NotifiedJobs } from '../types'
 
 // Shows above the prompt what Codex is doing, read from the Codex plugin's own
 // job records (<home>/.claude/plugins/data/<codex plugin>/state/<workspace>/state.json),
@@ -34,6 +34,10 @@ const isShown = atom({ plugin: 'codex-band', key: 'isShown' } as const, false)
 const shownAt = atom({ plugin: 'codex-band', key: 'shownAt' } as const, 0)
 const isPulseOn = atom({ plugin: 'codex-band', key: 'isPulseOn' } as const, false)
 const logged = atom({ plugin: 'codex-band', key: 'logged' } as const, {} as LoggedRows, { shape: 'logged-1' })
+// Each own job's brief, taken from the job-starting command when the job first shows up, so later Codex calls don't change it.
+const briefs = atom({ plugin: 'codex-band', key: 'briefs' } as const, {} as JobBriefs, { shape: 'briefs-1' })
+// The status each own job last popped up for, kept apart from the page rows so pop-ups work without the page.
+const notified = atom({ plugin: 'codex-band', key: 'notified' } as const, {} as NotifiedJobs, { shape: 'notified-1' })
 const lastCommand = atom({ plugin: 'codex-band', key: 'lastCommand' } as const, '')
 // Set once Codex comes up in the session, so the worker-limits note reaches the model before it writes a brief.
 const isCodexTopic = atom({ plugin: 'codex-band', key: 'isCodexTopic' } as const, false)
@@ -60,6 +64,18 @@ const CODEX_NAME = /(^|:)codex(?!-band\b)|astra-review/i
 function field(e: object, k: string) {
   const v = (e as Record<string, unknown>)[k]
   return typeof v === 'string' ? v : ''
+}
+
+// A Codex call that starts a job, so its text is that job's brief. Status, result, cancel and setup calls start none.
+const CODEX_START_SHELL = /codex-companion(?:\.mjs)?["']?\s+(task|review|adversarial-review|rescue)\b|\bcodex(\.exe)?\s+(exec|review)\b/i
+const CODEX_NOT_START = /(^|[:/-])(status|result|cancel|setup)$/i
+
+export function isCodexStart(e: object) {
+  if (!isCodexCall(e)) return false
+  const tool = field(e, 'tool')
+  if (tool === 'Bash' || tool === 'PowerShell') return CODEX_START_SHELL.test(field(e, 'command'))
+  if (tool === 'Skill') return !CODEX_NOT_START.test(field(e, 'skill'))
+  return tool === 'Agent'
 }
 
 function isCodexCall(e: object) {
@@ -296,11 +312,13 @@ async function logJob($: EngineInterface, url: string, job: CodexJob, command: s
     ? await $.tool.call({ ...base, action: 'update', data, if_version: known.version })
     : await $.tool.call({ ...base, action: 'set', data })
   if (failed(r)) {
-    // The row exists (a resumed session) or changed since (a thread added findings): re-read, then merge.
+    // The row exists (a resumed session) or changed since (a thread added findings): re-read, then merge,
+    // keeping the brief the row was first written with.
     const got: Call = await $.tool.call({ ...base, action: 'get' })
     const v = versionOf(got)
     if (failed(got) || !Number.isFinite(v)) return null
-    r = await $.tool.call({ ...base, action: 'update', data, if_version: v })
+    const { brief: _kept, ...merge } = data
+    r = await $.tool.call({ ...base, action: 'update', data: merge, if_version: v })
     if (failed(r)) return null
   }
   const v = versionOf(r)
@@ -423,13 +441,19 @@ export function notifyCommand(platform: Platform, title: string, body: string, l
   return null
 }
 
+// The engine has no platform call (Claude Code 2.1.322 dropped $.session.info), so: Windows sets OS, and uname names
+// macOS. Linux, WSL and hosted sessions are 'unknown', which raises no pop-up.
+let platform: Platform | null = null
 async function platformOf($: EngineInterface): Promise<Platform> {
+  if (platform) return platform
+  if ((await $.env.get('OS')) === 'Windows_NT') return (platform = 'windows')
   try {
-    const info = await $.session.info()
-    if (info.platform && !info.isHosted) return info.platform
-    if (info.isHosted) return 'unknown'
-  } catch { /* an engine without session info: fall back to the environment */ }
-  return (await $.env.get('OS')) === 'Windows_NT' ? 'windows' : 'unknown'
+    const r = await $.process.run(['uname', '-s'], { timeoutMs: 5000 })
+    platform = r.exitCode === 0 && r.stdout.trim() === 'Darwin' ? 'macos' : 'unknown'
+  } catch {
+    platform = 'unknown'
+  }
+  return platform
 }
 
 // The job's own row on the page: the page opens it, scrolls to it and highlights it.
@@ -463,29 +487,42 @@ export const register: Register = on => {
       try {
         const me = await $.session.id()
         const own = jobs.filter(j => j.sessionId === me)
-        const url = own.length ? await ensurePage($) : null
-        if (!url) return
+        if (!own.length) return
+        // No page (signed out of claude.ai, or its creation declined): rows aren't written, pop-ups still are.
+        const url = await ensurePage($)
         const rows = await read($, logged)
+        const seen = await read($, notified)
         const command = await read($, lastCommand)
         const task = await read($, taskTitle)
         const longMinutes = (await notifySettings($)).longMinutes
         for (const job of own) {
-          const known = rows[job.id]
-          if (known?.status === job.status) {
+          try {
+            let brief = (await read($, briefs))[job.id]
+            if (brief === undefined) {
+              brief = command
+              await update($, briefs, all => ({ ...all, [job.id]: command }))
+            }
+            const known = rows[job.id]
+            if (url && known?.status !== job.status) {
+              const version = await logJob($, url, job, brief, task, known)
+              if (version !== null) await update($, logged, all => ({ ...all, [job.id]: { status: job.status, version } }))
+            }
+            // A row logged before pop-ups were tracked on their own already had its pop-up.
+            const last = seen[job.id] ?? (known ? { status: known.status } : undefined)
+            if (last?.status !== job.status) {
+              await update($, notified, all => ({ ...all, [job.id]: { status: job.status, reminded: last?.reminded } }))
+              await notifyJob($, notifyEvent(last?.status, job.status), job, brief, task, url)
+              continue
+            }
             // Optional reminder, once per job, for a job running past the set time.
             const mins = minutesSince(job.startedAt, Date.now())
-            if (longMinutes > 0 && job.status === 'running' && !known.reminded && mins !== null && mins >= longMinutes) {
-              await update($, logged, all => ({ ...all, [job.id]: { ...known, reminded: true } }))
-              await notifyJob($, 'long', job, command, task, url)
+            if (longMinutes > 0 && job.status === 'running' && !last.reminded && mins !== null && mins >= longMinutes) {
+              await update($, notified, all => ({ ...all, [job.id]: { ...last, reminded: true } }))
+              await notifyJob($, 'long', job, brief, task, url)
             }
-            continue
-          }
-          const version = await logJob($, url, job, command, task, known)
-          if (version === null) continue
-          await update($, logged, all => ({ ...all, [job.id]: { status: job.status, version, reminded: known?.reminded } }))
-          await notifyJob($, notifyEvent(known?.status, job.status), job, command, task, url)
+          } catch { /* this job's row or pop-up failed: next scan */ }
         }
-      } catch { /* the page is out of reach (offline, signed out): next scan */ } finally {
+      } catch { /* the session or settings are out of reach: next scan */ } finally {
         isSyncing = false
       }
     }
@@ -572,8 +609,10 @@ export const register: Register = on => {
     if (isCodexCall(e)) {
       await update($, isCodexTopic, () => true)
       await setShown($, true)
-      const command = field(e, 'command') || field(e, 'skill') || field(e, 'prompt') || field(e, 'subagent_type')
-      await update($, lastCommand, () => command.slice(0, 2000))
+      if (isCodexStart(e)) {
+        const command = field(e, 'command') || field(e, 'skill') || field(e, 'prompt') || field(e, 'subagent_type')
+        await update($, lastCommand, () => command.slice(0, 2000))
+      }
     }
     return next(e)
   })

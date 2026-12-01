@@ -129,7 +129,7 @@ code { font: 13px var(--mono); }
       <label class="check"><input type="checkbox" id="delete-on"> Delete archived requests from this page</label>
       <label class="field">Delete after this many days in the archive
         <input type="number" id="delete-days" min="1" max="3650" step="1" required>
-        <span class="hint">This removes only the request's entry from this page, for good. Nothing else is touched: Codex's own job records, your code, branches and pull requests stay as they are. Deleting happens when you open this page.</span>
+        <span class="hint">This removes only the request's entry from this page, for good. Nothing else is touched: Codex's own job records, your code, branches and pull requests stay as they are. Deleting happens when you open this page, and the days count from when this page first showed the request as archived.</span>
       </label>
       <p class="error" id="settings-error" hidden></p>
       <div class="actions">
@@ -156,7 +156,11 @@ const chip = (text, cls) => `<span class="chip ${cls}">${text}</span>`;
 
 // Archived: older than the archive age, not with Codex and no finding left to handle.
 // With deletion on, an archived request's entry is deleted from this page once it has spent the delete age in the archive.
+// Time in the archive counts from when this page first showed the request archived, kept in the settings document as
+// archivedAt, so a request that is archived late (its last finding handled long after it was sent) still spends the
+// full delete age there.
 const DAY = 864e5;
+let archivedAt = {};
 const DEFAULTS = { archiveDays: 14, deleteOn: false, deleteDays: 14, autoHideMinutes: 10, notifyOn: true, notifyStarted: true, notifyFinished: true, notifyFailed: true, notifyStalled: true, notifyLongMinutes: 0 };
 let settings = { ...DEFAULTS };
 const whole = (v, min, max, fallback) => { const n = Math.round(Number(v)); return v !== '' && v != null && n >= min && n <= max ? n : fallback; };
@@ -193,7 +197,17 @@ const isArchived = r => {
   const open = (r.findings || []).some(f => (f.state || 'pending') === 'pending');
   return Number.isFinite(sentAt(r)) && Date.now() - sentAt(r) > settings.archiveDays * DAY && r.status !== 'queued' && r.status !== 'running' && !open;
 };
-const isDue = r => settings.deleteOn && isArchived(r) && Date.now() - sentAt(r) > (settings.archiveDays + settings.deleteDays) * DAY;
+// When each request was first seen archived; requests no longer archived (a finding reopened) are dropped.
+// Returns the new record when it changed, for saving.
+const noteArchived = rows => {
+  const now = Date.now();
+  const next = {};
+  for (const r of rows) if (isArchived(r)) next[r.id] = Number(archivedAt[r.id]) || now;
+  if (JSON.stringify(next) === JSON.stringify(archivedAt)) return null;
+  archivedAt = next;
+  return next;
+};
+const isDue = r => settings.deleteOn && isArchived(r) && Number(archivedAt[r.id]) > 0 && Date.now() - archivedAt[r.id] > settings.deleteDays * DAY;
 let view = 'active';
 try { view = localStorage.getItem('codex-band-view') || 'active'; } catch {}
 let lastRows = [];
@@ -257,7 +271,7 @@ function card(r, i) {
       <thead><tr><th>Level</th><th>Finding</th><th>What was done</th></tr></thead><tbody>${findings.map(f => {
         const [a, ac] = ACTION[f.state || 'pending'] || [esc(f.state), ''];
         return `<tr><td class="p">${esc(f.priority)}</td><td>${esc(f.title)}</td><td>${chip(a, ac)}${f.action ? `<div>${esc(f.action)}</div>` : ''}</td></tr>`; }).join('')}</tbody></table></div></div>` : '';
-    const links = [r.commentUrl && `<a href="${esc(r.commentUrl)}" target="_blank" rel="noopener">Full Codex output on GitHub</a>`,
+    const links = [/^https:\/\//.test(r.commentUrl || '') && `<a href="${esc(r.commentUrl)}" target="_blank" rel="noopener">Full Codex output on GitHub</a>`,
       r.pr && (/^https:\/\//.test(r.prUrl || '') ? `<a href="${esc(r.prUrl)}" target="_blank" rel="noopener">PR #${esc(r.pr)}</a>` : `<span>PR #${esc(r.pr)}</span>`)].filter(Boolean).join('');
     return `<details class="req" id="req-${esc(r.id)}"${i === 0 || r.id === focusId ? ' open' : ''}><summary>
       <span class="kind">${esc(r.kind || 'review')}</span><span class="ttl">${r.pr ? `#${esc(r.pr)} ` : ''}${esc(r.title || '')}</span><span class="when">${fmt(r.sentAt)}</span>
@@ -279,7 +293,10 @@ function card(r, i) {
   let rowsReady = false, settingsReady = false, swept = false;
   // Deletes due entries at most once per page load, outside the snapshot callbacks, one at a time.
   const sweep = () => {
-    if (swept || !rowsReady || !settingsReady || !settings.deleteOn) return;
+    if (!rowsReady || !settingsReady) return;
+    const changed = noteArchived(lastRows);
+    if (changed) db.doc('settings/page').set({ ...storedSettings, archivedAt: changed }).catch(() => {}); // not the owner, or offline
+    if (swept || !settings.deleteOn) return;
     swept = true;
     setTimeout(async () => {
       for (const r of lastRows.filter(isDue)) {
@@ -287,8 +304,12 @@ function card(r, i) {
       }
     }, 0);
   };
+  // The whole settings document, so a save keeps fields this page doesn't edit (such as movedTo and movedHash).
+  let storedSettings = {};
   db.doc('settings/page').onSnapshot(snap => {
-    settings = readSettings(snap.data());
+    storedSettings = snap.data() || {};
+    settings = readSettings(storedSettings);
+    archivedAt = storedSettings.archivedAt && typeof storedSettings.archivedAt === 'object' ? storedSettings.archivedAt : {};
     if (!snap.metadata?.fromCache) settingsReady = true;
     render(lastRows);
     sweep();
@@ -327,7 +348,7 @@ function card(r, i) {
     });
     if (JSON.stringify(next) === JSON.stringify(settings)) { dialog.close(); return; }
     try {
-      await db.doc('settings/page').set(next);
+      await db.doc('settings/page').set({ ...storedSettings, archivedAt, ...next });
       dialog.close();
       settings = next;
       swept = false;
