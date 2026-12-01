@@ -173,7 +173,8 @@ async function stopJob($: EngineInterface, job: CodexJob) {
     for (const market of (await $.fs.list(cache)).filter(d => d.kind === 'dir' && /codex/i.test(d.name))) {
       const root = `${cache}/${market.name}/codex`
       if (!(await $.fs.exists(root))) continue
-      const versions = (await $.fs.list(root)).filter(d => d.kind === 'dir').map(d => d.name).sort()
+      const versions = (await $.fs.list(root)).filter(d => d.kind === 'dir').map(d => d.name)
+      versions.sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
       for (const v of versions.reverse()) {
         const candidate = `${root}/${v}/scripts/codex-companion.mjs`
         if (await $.fs.exists(candidate)) { script = candidate; break }
@@ -292,7 +293,8 @@ function pageRow(job: CodexJob, command: string, task: string) {
     sentAt: job.createdAt ?? job.startedAt,
     thread: job.workspace,
   }
-  if (command) row.brief = command
+  const brief = command ? briefText(command) : ''
+  if (brief) row.brief = brief
   if (job.sessionId) row.claudeSession = job.sessionId
   if (task) row.claudeTask = task
   if (job.threadId) Object.assign(row, { threadId: job.threadId, codexUrl: `codex://threads/${job.threadId}` })
@@ -373,15 +375,42 @@ const oneLine = (s: string | null | undefined, n: number) => {
   return line.length > n ? `${line.slice(0, n - 1).trimEnd()}…` : line
 }
 
-// The brief as a short, readable name: the companion command's own flags and quotes dropped.
-export function briefTitle(command: string) {
-  const text = command
+// The brief's own words: the companion invocation (with its local path), its flags and the surrounding quotes dropped.
+function briefWords(command: string) {
+  return command
     .replace(/^.*?codex-companion(?:\.mjs)?["']?\s+\w+\s*/i, '')
     .replace(/(^|\s)--[\w-]+(?:[= ](?!["'])\S+)?/g, ' ')
     .replace(/^\/codex:\w+\s*/i, '')
     .trim()
     .replace(/^["']|["']$/g, '')
-  return oneLine(text.split(/\r?\n/).find(l => l.trim()) ?? '', 70)
+}
+
+// The brief as a short, readable name: the companion command's own flags and quotes dropped.
+export function briefTitle(command: string) {
+  return oneLine(briefWords(command).split(/\r?\n/).find(l => l.trim()) ?? '', 70)
+}
+
+const BRIEF_MAX = 1500
+// The brief as written to the page: every line kept, but no local path, leading NAME=value assignments, or the
+// options before the brief. Only flags ahead of the brief go, so a brief that mentions "--strict" keeps it.
+export function briefText(command: string) {
+  let text = command
+    .replace(/^\s*(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)\s+)+/, '')
+    .replace(/^.*?codex-companion(?:\.mjs)?["']?\s+\w+\s*/i, '')
+    .replace(/^\s*codex(?:\.exe)?\s+(?:exec|review)\s*/i, '')
+    .replace(/^\/codex:\w+\s*/i, '')
+  // The companion script's options that take a value (codex-companion.mjs valueOptions); all others stand alone.
+  const valued = /^--(?:base|scope|model|effort|cwd|prompt-file|source|job-id|timeout-ms|poll-interval-ms)\s+(?:"[^"]*"|'[^']*'|\S+)\s*/
+  let flag: RegExpMatchArray | null
+  while ((flag = valued.exec(text) ?? /^--[\w-]+(?:=\S*)?\s*/.exec(text))) text = text.slice(flag[0].length)
+  const q = text[0]
+  // A quoted brief: its words are what's inside the quotes; anything after the closing quote is more options.
+  if (q === '"' || q === "'") {
+    const end = text.lastIndexOf(q)
+    text = end > 0 ? text.slice(1, end) : text.slice(1)
+  }
+  text = text.trim()
+  return text.length > BRIEF_MAX ? `${text.slice(0, BRIEF_MAX - 1).trimEnd()}…` : text
 }
 
 // Short, plain text: it can show on a lock screen, so names and one-line summaries only, never code.
@@ -664,10 +693,13 @@ export const register: Register = on => {
     let head: string
     let detail = ''
     const j = running[0]
+    // Stop acts only on this session's own job; a job of another Claude session is shown but stopped there.
+    const isOther = Boolean(j) && !snap.isFromPage && j?.sessionId !== me
     if (j) {
       const mins = minutesSince(j.startedAt, now)
       head = `Codex ${j.kind} running`
       detail = `in ${j.workspace}${j.phase ? `: ${j.phase}` : ''}${mins !== null ? `, ${mins} min` : ''}`
+      if (isOther) detail += ' (another session)'
       if (running.length > 1) detail += ` (+${running.length - 1} more)`
     } else if (last) {
       const mins = minutesSince(last.updatedAt, now)
@@ -681,10 +713,12 @@ export const register: Register = on => {
     }
 
     const armed = await read($, stopArmed)
-    const isArmed = Boolean(j) && armed.id === j?.id && now - armed.at < ARM_MS
+    const isArmed = Boolean(j) && !isOther && armed.id === j?.id && now - armed.at < ARM_MS
+    const isStoppable = Boolean(j) && !snap.isFromPage && !isOther
     const onStop = async () => {
       if (!j) return $.ui.toast('No Codex job is running.')
       if (snap.isFromPage) return $.ui.toast(`Codex runs on the desktop: stop this ${j.kind} there.`)
+      if (isOther) return $.ui.toast('That Codex job belongs to another Claude session. Stop it there.')
       if (!isArmed) return update($, stopArmed, () => ({ id: j.id, at: Date.now() }))
       await update($, stopArmed, () => ({ id: '', at: 0 }))
       await stopJob($, j)
@@ -711,7 +745,7 @@ export const register: Register = on => {
           <Box gap={2}>
             {requests}
             {/* No Button can be disabled: idle, Stop is drawn dim, keeps that look under the pointer, and its press only says so. */}
-            <Box key="stop-area"><Button key="stop" plain label={isArmed ? 'Confirm stop' : 'Stop'} dimColor={!j || snap.isFromPage} hover={j && !snap.isFromPage ? undefined : { dimColor: true }} onPress={onStop} /></Box>
+            <Box key="stop-area"><Button key="stop" plain label={isArmed ? 'Confirm stop' : 'Stop'} dimColor={!isStoppable} hover={isStoppable ? undefined : { dimColor: true }} onPress={onStop} /></Box>
             <Button key="hide" plain label="Hide" onPress={() => setShown($, false)} />
           </Box>
         </Box>

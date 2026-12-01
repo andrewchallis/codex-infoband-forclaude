@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { briefTitle, isCodexStart, isOwnPageCall, jobLink, jobsFromPage, notifyCommand, notifyEvent, notifyText, parseMoved, parseNotify } from '../hooks/register'
+import { briefText, briefTitle, isCodexStart, isOwnPageCall, jobLink, jobsFromPage, notifyCommand, notifyEvent, notifyText, parseMoved, parseNotify } from '../hooks/register'
 
 const BAND = {
   plugin: 'codex-band',
@@ -8,13 +8,16 @@ const BAND = {
 } as const
 
 // onRun may return a string: that command's stdout. env holds environment variables besides HOME.
-function engine(on: Parameters<Parameters<typeof test>[1]>[1], jobs: object[] = [], onTool?: (e: Record<string, unknown>) => { text?: string; isError?: boolean } | void, onRun?: (argv: readonly string[], init?: { env?: Record<string, string> }) => string | void, store: Record<string, unknown> = {}, hasJobFiles = true, env: Record<string, string> = {}) {
+// opts.toasts collects every toast shown; opts.dirs(path) may name the folders a listed path holds.
+type EngineOpts = { toasts?: string[]; dirs?: (path: string) => string[] | undefined }
+function engine(on: Parameters<Parameters<typeof test>[1]>[1], jobs: object[] = [], onTool?: (e: Record<string, unknown>) => { text?: string; isError?: boolean } | void, onRun?: (argv: readonly string[], init?: { env?: Record<string, string> }) => string | void, store: Record<string, unknown> = {}, hasJobFiles = true, env: Record<string, string> = {}, opts: EngineOpts = {}) {
   on('store.get', (_, e) => ({ value: store[e.key] }))
   on('store.set', (_, e) => { store[e.key] = e.value; return { value: undefined } })
   on('store.delete', (_, e) => { delete store[e.key]; return { value: undefined } })
   on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/a' : env[e.name] }))
   on('fs.list', (_, e) => (!hasJobFiles ? { value: [] } : {
-    value: [{ name: /state$/.test(e.path) ? 'ws-0123456789abcdef' : 'codex-openai-codex', kind: 'dir', size: 0, mtimeMs: 0, isLink: false }],
+    value: (opts.dirs?.(e.path) ?? [/state$/.test(e.path) ? 'ws-0123456789abcdef' : 'codex-openai-codex'])
+      .map(name => ({ name, kind: 'dir' as const, size: 0, mtimeMs: 0, isLink: false })),
   }))
   on('fs.exists', () => ({ value: true }))
   on('fs.read', () => ({ value: JSON.stringify({ jobs }) }))
@@ -23,7 +26,7 @@ function engine(on: Parameters<Parameters<typeof test>[1]>[1], jobs: object[] = 
     const out = onRun?.(e.argv, (e as { init?: { env?: Record<string, string> } }).init)
     return { value: { exitCode: 0, stdout: typeof out === 'string' ? out : '', stderr: '' } }
   })
-  on('ui.toast', () => ({ value: undefined }))
+  on('ui.toast', (_, e) => { opts.toasts?.push(JSON.stringify(e)); return { value: undefined } })
   on('command.register', () => ({ value: { command: 'codex-band' } }))
   on('session.id', () => ({ value: 'me' }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -259,6 +262,67 @@ test('Stop cancels the running job only on the confirming press; Details opens t
   await ui.press({ key: 'details' })
   expect(runs.some(a => a.includes(MINE))).toBe(true)
   await ui.unmount()
+})
+
+test("another session's running job: shown as such, and Stop never cancels it", async ($, on) => {
+  const job = { id: 'task-x', status: 'running', kindLabel: 'task', updatedAt: new Date().toISOString(), sessionId: 'other', workspaceRoot: '/work/w' }
+  const runs: string[][] = []
+  const toasts: string[] = []
+  engine(on, [job], undefined, argv => { runs.push([...argv]) }, { pageUrl: MINE }, true, {}, { toasts })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.command.run({ command: 'codex-band', args: '' })
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(((await ui.find({ type: 'Text', text: /another session/ })) as { text?: string } | null)?.text).toContain('(another session)')
+  await ui.press({ key: 'stop' })
+  await ui.press({ key: 'stop' })
+  await ui.press({ key: 'stop' })
+  expect(runs.some(a => a.includes('cancel'))).toBe(false)
+  expect(toasts.some(t => t.includes('belongs to another Claude session'))).toBe(true)
+  await ui.unmount()
+})
+
+test("with another session's job also running, Stop still cancels this session's own job on the second press", async ($, on) => {
+  const now = new Date().toISOString()
+  const other = { id: 'task-x', status: 'running', kindLabel: 'task', updatedAt: now, sessionId: 'other', workspaceRoot: '/work/o' }
+  const mine = { id: 'task-9', status: 'running', kindLabel: 'task', updatedAt: now, sessionId: 'me', workspaceRoot: '/work/w' }
+  const runs: string[][] = []
+  engine(on, [other, mine], undefined, argv => { runs.push([...argv]) }, { pageUrl: MINE })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  await ui.press({ key: 'stop' })
+  expect(runs.some(a => a.includes('cancel'))).toBe(false)
+  await ui.press({ key: 'stop' })
+  expect(runs.filter(a => a.includes('cancel')).map(a => a.slice(2))).toEqual([['cancel', 'task-9', '--cwd', '/work/w', '--json']])
+  await ui.unmount()
+})
+
+test('Stop uses the newest Codex plugin version, compared as numbers (1.10.0 over 1.9.0)', async ($, on) => {
+  const job = { id: 'task-9', status: 'running', kindLabel: 'task', updatedAt: new Date().toISOString(), sessionId: 'me', workspaceRoot: '/work/w' }
+  const runs: string[][] = []
+  const dirs = (path: string) => (/[\\/]codex[\\/]?$/.test(path) ? ['1.9.0', '1.10.0', '1.2.3'] : undefined)
+  engine(on, [job], undefined, argv => { runs.push([...argv]) }, { pageUrl: MINE }, true, {}, { dirs })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  await ui.press({ key: 'stop' })
+  await ui.press({ key: 'stop' })
+  expect(runs.find(a => a.includes('cancel'))?.[1]).toBe('/home/a/.claude/plugins/cache/codex-openai-codex/codex/1.10.0/scripts/codex-companion.mjs')
+  await ui.unmount()
+})
+
+test('the brief written to the page: no local path, flags or environment assignments, every line kept, capped', () => {
+  const command = 'CODEX_TOKEN=abc123 node "C:\\Users\\someone\\.claude\\plugins\\cache\\openai-codex\\codex\\1.0.0\\scripts\\codex-companion.mjs" task --background --write --model gpt-5 "Fix the login race\nThen run npm test"'
+  const text = briefText(command)
+  expect(text).toBe('Fix the login race\nThen run npm test')
+  expect(text).not.toContain('Users')
+  expect(text).not.toContain('--')
+  expect(text).not.toContain('abc123')
+  expect(briefText('FOO=bar BAZ="a b" codex exec "do it"')).toBe('do it')
+  expect(briefText('node /p/codex-companion.mjs task --write "Review with --strict mode on" --json')).toBe('Review with --strict mode on')
+  expect(briefText('/codex:rescue --background check the --base flag')).toBe('check the --base flag')
+  const long = briefText(`node /p/codex-companion.mjs task "${'x'.repeat(3000)}"`)
+  expect(long.length).toBe(1500)
+  expect(long.endsWith('…')).toBe(true)
+  expect(briefText('node /p/codex-companion.mjs task "short"')).toBe('short')
 })
 
 test('a moved page: its settings pointer is read, the mod switches to the new home and Details opens its tab', async ($, on) => {
